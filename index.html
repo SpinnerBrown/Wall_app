@@ -70,6 +70,9 @@ button.chip{padding:8px 13px;font-size:14px;cursor:pointer}
 .hid{position:absolute;left:-9999px;width:1px;height:1px;opacity:0}
 .center{text-align:center;padding:30px 10px}
 input[type=range]{padding:0;height:32px}
+.gbusy{opacity:.55;pointer-events:none}
+.hint{font-size:14px;color:var(--mut);margin:8px 2px}
+.lvl .chip{padding:8px 12px}
 </style>
 </head>
 <body>
@@ -114,12 +117,18 @@ const txDone=t=>new Promise((res,rej)=>{t.oncomplete=()=>res();t.onerror=()=>rej
 const getAll=s=>reqP(db.transaction(s).objectStore(s).getAll());
 
 /* ---------- state & normalisers (fill defaults so old records always load) ---------- */
-const S={walls:[],problems:[],meta:{key:'meta',schemaVersion:SCHEMA,lastBackupAt:null,changes:0}};
+const META_DEFAULTS={key:'meta',schemaVersion:SCHEMA,lastBackupAt:null,changes:0,climberIn:70};
+const S={walls:[],problems:[],meta:Object.assign({},META_DEFAULTS)};
+const MAP_CLS=['good','poor','foot'];
+function normMapHold(h){return{id:String(h.id||uid()),x:Math.min(1,Math.max(0,+h.x||0)),y:Math.min(1,Math.max(0,+h.y||0)),r:Math.min(0.15,Math.max(0.004,+h.r||0.02)),cls:MAP_CLS.includes(h.cls)?h.cls:'good'};}
 function normWall(w){return{
   id:String(w.id||uid()),name:String(w.name||'Wall'),
   photoBuf:w.photoBuf,photoType:w.photoType||'image/jpeg',
   w:+w.w>0?+w.w:1,h:+w.h>0?+w.h:1,
-  createdAt:+w.createdAt||now(),archived:!!w.archived,archivedAt:w.archivedAt||null};}
+  createdAt:+w.createdAt||now(),archived:!!w.archived,archivedAt:w.archivedAt||null,
+  holdMap:Array.isArray(w.holdMap)?w.holdMap.map(normMapHold):[],
+  boardFt:(+w.boardFt>=4&&+w.boardFt<=30)?+w.boardFt:12};}
+const climberIn=()=>(+S.meta.climberIn>=48&&+S.meta.climberIn<=90)?+S.meta.climberIn:70;
 function normHold(h){return{x:Math.min(1,Math.max(0,+h.x||0)),y:Math.min(1,Math.max(0,+h.y||0)),r:Math.min(0.15,Math.max(0.004,+h.r||0.03)),role:ROLE_SET.has(h.role)?h.role:'hand',color:/^#[0-9a-fA-F]{6}$/.test(h.color||'')?String(h.color).toLowerCase():''};}
 function normProb(p){return{
   id:String(p.id||uid()),wallId:String(p.wallId||''),name:String(p.name||'Untitled'),
@@ -137,7 +146,7 @@ async function load(){
   S.walls=(await getAll('walls')).map(normWall);
   S.problems=(await getAll('problems')).map(normProb);
   const m=(await getAll('meta')).find(x=>x.key==='meta');
-  if(m)S.meta=Object.assign({key:'meta',schemaVersion:SCHEMA,lastBackupAt:null,changes:0},m);
+  if(m)S.meta=Object.assign({},META_DEFAULTS,m);
 }
 async function commitProblem(p,remove){
   const m=Object.assign({},S.meta,{changes:(S.meta.changes||0)+1});
@@ -150,6 +159,10 @@ async function commitProblem(p,remove){
   S.meta=m;
 }
 async function saveMeta(m){const t=db.transaction('meta','readwrite');t.objectStore('meta').put(m);await txDone(t);S.meta=m;}
+async function saveWall(w){const t=db.transaction('walls','readwrite');t.objectStore('walls').put(w);await txDone(t);}
+let mapSaveT=null;
+function queueMapSave(w){clearTimeout(mapSaveT);mapSaveT=setTimeout(()=>{mapSaveT=null;saveWall(w).catch(()=>toast('Could not save the hold map'));},400);}
+function flushMapSave(w){if(!mapSaveT)return Promise.resolve();clearTimeout(mapSaveT);mapSaveT=null;return saveWall(w).catch(()=>toast('Could not save the hold map'));}
 
 /* ---------- photos ---------- */
 const urlCache=new Map();
@@ -246,25 +259,281 @@ function mountStage(host,wall,onTap,onSwipe){
   host.addEventListener('pointercancel',end);
   host.addEventListener('wheel',e=>{e.preventDefault();measure();const p=rel(e),nk=Math.max(f,Math.min(f*5,k*(e.deltaY<0?1.2:1/1.2)));
     const cx=(p.x-tx)/k,cy=(p.y-ty)/k;k=nk;tx=p.x-cx*k;ty=p.y-cy*k;apply();},{passive:false});
-  function render(holds,dim){
+  function render(holds,dim,extra){
     let mask='';
     if(dim&&holds.length){
       mask=`<defs><mask id="dm"><rect width="${W}" height="${H}" fill="#fff"/>${holds.map(h=>`<circle cx="${h.x*W}" cy="${h.y*H}" r="${h.r*W}" fill="#000"/>`).join('')}</mask></defs><rect width="${W}" height="${H}" fill="#000" fill-opacity=".42" mask="url(#dm)"/>`;
     }
-    svg.innerHTML=mask+holds.map(h=>ringSVG(h,W,H)).join('');
+    svg.innerHTML=mask+holds.map(h=>ringSVG(h,W,H)).join('')+(extra||'');
   }
+  function raw(html){svg.innerHTML=html;}
   fit();
-  const api={fit,resize,render,getK:()=>k};
+  const api={fit,resize,render,raw,getK:()=>k};
   curStage=api;return api;
 }
 window.addEventListener('resize',()=>curStage&&curStage.resize());
 document.addEventListener('gesturestart',e=>e.preventDefault());
 
+/* ---------- hold auto-detect (draft for the hold map; the user corrects it) ----------
+   Holds on this kind of wall are pale (low saturation) against warmer plywood and black paint.
+   Score each pixel by how much less saturated / brighter it is than its neighbourhood, threshold,
+   clean up, then keep blob-shaped components. Returns [{x,y,r}] as fractions of width/height. */
+function detectHoldsRGBA(data,w,h){
+  const N=w*h,S=new Float32Array(N),V=new Float32Array(N);
+  for(let i=0,j=0;i<N;i++,j+=4){const r=data[j],g=data[j+1],b=data[j+2];const mx=Math.max(r,g,b),mn=Math.min(r,g,b);V[i]=mx/255;S[i]=mx>0?(mx-mn)/mx:0;}
+  const box=(src,rad)=>{ /* box blur via integral image */
+    const I=new Float64Array((w+1)*(h+1));
+    for(let y=0;y<h;y++){let row=0;for(let x=0;x<w;x++){row+=src[y*w+x];I[(y+1)*(w+1)+x+1]=I[y*(w+1)+x+1]+row;}}
+    const out=new Float32Array(N);
+    for(let y=0;y<h;y++){const y0=Math.max(0,y-rad),y1=Math.min(h,y+rad+1);
+      for(let x=0;x<w;x++){const x0=Math.max(0,x-rad),x1=Math.min(w,x+rad+1);
+        out[y*w+x]=(I[y1*(w+1)+x1]-I[y0*(w+1)+x1]-I[y1*(w+1)+x0]+I[y0*(w+1)+x0])/((y1-y0)*(x1-x0));}}
+    return out;};
+  const D=Math.max(w,h),rad=Math.round(20*D/640);
+  const Sb=box(S,rad),Vb=box(V,rad);
+  let M=new Uint8Array(N);
+  for(let i=0;i<N;i++){const z=(Sb[i]-S[i])+0.6*(V[i]-Vb[i]);M[i]=(z>0.2&&V[i]>0.3&&S[i]<0.55)?1:0;}
+  const erode=m=>{const o=new Uint8Array(N);for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){const i=y*w+x;o[i]=m[i]&m[i-1]&m[i+1]&m[i-w]&m[i+w]&m[i-w-1]&m[i-w+1]&m[i+w-1]&m[i+w+1];}return o;};
+  const dilate=m=>{const o=new Uint8Array(N);for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){const i=y*w+x;o[i]=m[i]|m[i-1]|m[i+1]|m[i-w]|m[i+w]|m[i-w-1]|m[i-w+1]|m[i+w-1]|m[i+w+1];}return o;};
+  M=dilate(erode(M));M=erode(erode(dilate(dilate(M))));
+  { /* fill holes: background reachable from the border stays 0 */
+    const bg=new Uint8Array(N),st=[];
+    for(let x=0;x<w;x++){st.push(x,(h-1)*w+x);}for(let y=0;y<h;y++){st.push(y*w,y*w+w-1);}
+    while(st.length){const i=st.pop();if(bg[i]||M[i])continue;bg[i]=1;const x=i%w,y=(i-x)/w;if(x>0)st.push(i-1);if(x<w-1)st.push(i+1);if(y>0)st.push(i-w);if(y<h-1)st.push(i+w);}
+    for(let i=0;i<N;i++)if(!bg[i])M[i]=1;
+  }
+  const label=m=>{ /* connected components */
+    const lab=new Int32Array(N),comps=[];let n=0;const st=[];
+    for(let i0=0;i0<N;i0++){if(!m[i0]||lab[i0])continue;n++;let A=0,sx=0,sy=0,x0=w,x1=0,y0=h,y1=0,sv=0,ss=0;const px=[];
+      st.push(i0);lab[i0]=n;
+      while(st.length){const i=st.pop();const x=i%w,y=(i-x)/w;A++;sx+=x;sy+=y;sv+=V[i];ss+=S[i];px.push(i);
+        if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;
+        if(x>0&&m[i-1]&&!lab[i-1]){lab[i-1]=n;st.push(i-1);}if(x<w-1&&m[i+1]&&!lab[i+1]){lab[i+1]=n;st.push(i+1);}
+        if(y>0&&m[i-w]&&!lab[i-w]){lab[i-w]=n;st.push(i-w);}if(y<h-1&&m[i+w]&&!lab[i+w]){lab[i+w]=n;st.push(i+w);}}
+      comps.push({A,x:sx/A,y:sy/A,bw:x1-x0+1,bh:y1-y0+1,mv:sv/A,ms:ss/A,px});}
+    return comps;};
+  const minA=Math.pow(D*0.006,2),maxR=D*0.045,out=[];
+  for(const c of label(M)){
+    let parts=[c];
+    if(Math.sqrt(c.A/Math.PI)>maxR){ /* split touching holds by eroding the blob until it breaks apart */
+      let sub=new Uint8Array(N);for(const i of c.px)sub[i]=1;let it=0,pieces=[];
+      while(it<5){sub=erode(sub);it++;pieces=label(sub);if(pieces.length!==1)break;}
+      parts=pieces.map(p=>{let pm=new Uint8Array(N);for(const i of p.px)pm[i]=1;for(let k=0;k<it;k++)pm=dilate(pm);
+        let A=0,sx=0,sy=0,x0=w,x1=0,y0=h,y1=0,sv=0,ss=0;for(const i of c.px){if(!pm[i])continue;const x=i%w,y=(i-x)/w;A++;sx+=x;sy+=y;sv+=V[i];ss+=S[i];if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;}
+        return A?{A,x:sx/A,y:sy/A,bw:x1-x0+1,bh:y1-y0+1,mv:sv/A,ms:ss/A}:null;}).filter(Boolean);
+    }
+    for(const p of parts){const r=Math.sqrt(p.A/Math.PI);
+      if(p.A<minA||r>maxR)continue;
+      if(Math.max(p.bw,p.bh)/Math.max(1,Math.min(p.bw,p.bh))>4)continue;
+      if(p.A/(p.bw*p.bh)<0.35)continue;
+      if(p.mv<0.42||p.ms>0.45)continue;
+      out.push({x:p.x,y:p.y,r});}
+  }
+  out.sort((a,b)=>b.r-a.r);const keep=[];
+  for(const o of out){if(keep.some(k=>Math.hypot(k.x-o.x,k.y-o.y)<(k.r+o.r)*0.75))continue;keep.push(o);}
+  return keep.map(k=>({x:k.x/w,y:k.y/h,r:Math.min(0.15,Math.max(0.006,k.r*1.15/w))}));
+}
+
+/* ---------- problem generator ----------
+   Builds problems only from mapped holds. Every candidate must pass the hard rules; survivors are ranked
+   by a quality score. Units: inches along the board; H = climber height. Rule set is in the plan doc. */
+const GEN_LEVELS={
+  warmup:{n:[5,10],d:[.22,.36],poor:[0,0],cross:0,cut:0,finishPoor:false,poorW:0},
+  easy:{n:[5,9],d:[.26,.42],poor:[0,.2],cross:0,cut:0,finishPoor:false,poorW:.3},
+  medium:{n:[4,8],d:[.30,.48],poor:[.2,.5],cross:0,cut:0,finishPoor:false,poorW:1},
+  hard:{n:[4,7],d:[.36,.56],poor:[.4,.8],cross:1,cut:1,finishPoor:true,poorW:1.6},
+  project:{n:[3,7],d:[.42,.64],poor:[.6,1],cross:1,cut:2,finishPoor:true,poorW:2.2}};
+const GEN_ORDER=['warmup','easy','medium','hard','project'];
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+
+function genContext(o){
+  /* o: {map,wallW,wallH,boardIn,H,level,reqIds,feetMode,saved} */
+  const s=o.boardIn/o.wallH,H=o.H,L=GEN_LEVELS[o.level];
+  const P=o.map.map((h,i)=>({i,id:h.id,x:h.x,y:h.y,r:h.r,cls:h.cls,X:h.x*o.wallW*s,Y:(1-h.y)*o.boardIn,R:h.r*o.wallW*s,uses:0}));
+  const nearest=(q)=>{let best=-1,bd=1e9;const qx=q.x*o.wallW*s,qy=(1-q.y)*o.boardIn;for(const h of P){const d=Math.hypot(qx-h.X,qy-h.Y);if(d<bd){bd=d;best=h.i;}}return best>=0&&bd<=Math.max(P[best].R*1.3,2.5)?best:-1;};
+  const savedSets=[];
+  for(const p of (o.saved||[])){const set=new Set();for(const q of p.holds){const k=nearest(q);if(k<0)continue;P[k].uses++;if(q.role!=='foot')set.add(k);}if(set.size)savedSets.push(set);}
+  const req=new Set((o.reqIds||[]).map(id=>P.findIndex(h=>h.id===id)).filter(i=>i>=0));
+  const hands=P.filter(h=>h.cls!=='foot'&&(h.cls==='good'||L.poorW>0||req.has(h.i))).map(h=>h.i);
+  const allHands=P.filter(h=>h.cls!=='foot');
+  /* zones come from the 3rd-lowest / 3rd-highest hand holds so one stray (or mis-mapped) hold can't move them */
+  const ys=allHands.map(h=>h.Y).sort((a,b)=>a-b);
+  const minY=ys[Math.min(2,ys.length-1)]||0,maxY=ys[Math.max(0,ys.length-3)]||0;
+  const zoneStart=minY+0.3*H,zoneTop=maxY-0.15*H;
+  /* a chosen hold far below the lowest hand holds can only be a foot */
+  const asFoot=i=>P[i].cls==='foot'||P[i].Y<minY-0.15*H;
+  const reqHand=[...req].filter(i=>!asFoot(i)),reqFoot=[...req].filter(i=>asFoot(i));
+  const goodOrReq=i=>P[i].cls==='good'||req.has(i);
+  const startOK=i=>(L.poorW===0||o.level==='easy')?goodOrReq(i):true;
+  const lowZone=hands.filter(i=>P[i].Y<=zoneStart);
+  const starts=[];
+  for(const i of lowZone){if(goodOrReq(i))starts.push({holds:[i],l:i,r:i,matched:true,w:req.has(i)?12:1});}
+  for(const i of lowZone)for(const j of lowZone){if(i>=j)continue;const a=P[i],b=P[j],dx=Math.abs(a.X-b.X);
+    if(dx<0.1*H||dx>0.28*H||Math.abs(a.Y-b.Y)>0.15*H)continue;if(!startOK(i)||!startOK(j))continue;
+    const l=a.X<=b.X?i:j,r=l===i?j:i;starts.push({holds:[l,r],l,r,matched:false,w:(req.has(i)||req.has(j))?12:1});}
+  /* a required hand hold inside the start zone must be a start hold, otherwise the problem would start above it */
+  const reqLow=reqHand.filter(i=>P[i].Y<=zoneStart);
+  const startCfgs=reqLow.length?starts.filter(c=>reqLow.every(i=>c.holds.includes(i))):starts;
+  return {o,H,L,P,s,hands,req,reqHand,reqFoot,zoneStart,zoneTop,minY,maxY,startCfgs,savedSets,
+    finishOK:i=>P[i].cls==='good'||L.finishPoor||req.has(i)};
+}
+
+function genRollout(c,rng){
+  const {P,H,L}=c;if(!c.startCfgs.length)return null;
+  let tw=0;for(const s of c.startCfgs)tw+=s.w;let u=rng()*tw,cfg=c.startCfgs[0];
+  for(const s of c.startCfgs){u-=s.w;if(u<=0){cfg=s;break;}}
+  const pos={L:cfg.l,R:cfg.r},used=new Set(cfg.holds),pend=new Set(c.reqHand.filter(i=>!used.has(i)));
+  let next=cfg.matched?(rng()<.5?'L':'R'):(P[pos.L].Y<=P[pos.R].Y?'L':'R');
+  const moves=[];let crosses=0,finish=-1;
+  const dMin=Math.max(0.17,L.d[0]*0.85)*H,dMax=Math.min(0.72,L.d[1])*H,cen=(L.d[0]+L.d[1])/2*H,sig=(L.d[1]-L.d[0])/2*H*0.8;
+  for(let step=0;step<=L.n[1];step++){
+    const other=next==='L'?'R':'L',sH=P[pos[other]],mH=P[pos[next]];
+    let nr=null;for(const i of pend)if(!nr||P[i].Y<nr.Y)nr=P[i];
+    const cands=[];let tot=0;
+    for(const i of c.hands){
+      if(used.has(i))continue;const t=P[i];
+      const dx=t.X-sH.X,dy=t.Y-sH.Y,d=Math.hypot(dx,dy);
+      const isReq=pend.has(i);
+      if((d<dMin&&!(isReq&&c.req.has(sH.i)&&d>=0.08*H))||d>dMax)continue;
+      if(t.Y-mH.Y<(isReq?0.04:0.1)*H||dy<-0.05*H||Math.abs(dx)>0.5*H)continue;
+      const cross=next==='L'?dx>0.06*H:dx<-0.06*H;
+      if(cross&&crosses>=L.cross)continue;
+      if(!isReq){let close=false;for(const k of used){if(Math.hypot(P[k].X-t.X,P[k].Y-t.Y)<0.12*H){close=true;break;}}
+        /* don't crowd a chosen hold with a neighbour the climber would use instead */
+        for(const k of pend){if(Math.hypot(P[k].X-t.X,P[k].Y-t.Y)<0.17*H){close=true;break;}}if(close)continue;}
+      if(nr&&!isReq&&t.Y>nr.Y+0.12*H)continue;
+      const top=t.Y>=c.zoneTop;
+      if(top&&!isReq&&pend.size)continue;
+      if(top&&!c.finishOK(i))continue;
+      let w=Math.exp(-Math.pow((d-cen)/sig,2));
+      if(t.cls==='poor'&&!isReq)w*=L.poorW;
+      w*=1/(1+0.35*t.uses);
+      w*=Math.min(1.5,Math.max(0.4,(t.Y-mH.Y)/(0.3*H)));
+      if(cross)w*=0.35;
+      if(isReq)w*=30;else if(nr)w*=0.3+2*Math.exp(-Math.hypot(t.X-nr.X,t.Y-nr.Y)/(0.6*H));
+      if(w<=0)continue;cands.push([i,w,cross,d]);tot+=w;
+    }
+    if(!cands.length)return null;
+    let v=rng()*tot,pick=cands[0];for(const cd of cands){v-=cd[1];if(v<=0){pick=cd;break;}}
+    const [i,,cross,d]=pick;
+    moves.push({hand:next,from:pos[next],stay:pos[other],to:i,d,cross});
+    if(cross)crosses++;
+    used.add(i);pend.delete(i);pos[next]=i;next=other;
+    if(P[i].Y>=c.zoneTop&&c.finishOK(i)&&!pend.size){finish=i;break;}
+  }
+  if(finish<0)return null;
+  return {cfg,moves,finish};
+}
+
+function genFeet(c,r){
+  /* stances = hand positions; every stance needs a usable foot (rule 8). Marked mode adds the fewest foot holds. */
+  const {P,H,L,o}=c,hand=new Set(r.cfg.holds.concat(r.moves.map(m=>m.to)));
+  const st=[{a:r.cfg.l,b:r.cfg.r}];for(const m of r.moves)st.push({a:m.to,b:m.stay});
+  const inBox=(f,s)=>{const a=P[s.a],b=P[s.b],lo=Math.min(a.Y,b.Y),xm=(a.X+b.X)/2;return f.Y<=lo-0.4*H&&f.Y>=lo-1.0*H&&Math.abs(f.X-xm)<=0.45*H;};
+  const ideal=(f,s)=>{const lo=Math.min(P[s.a].Y,P[s.b].Y);return 1-Math.min(1,Math.abs(f.Y-(lo-0.62*H))/(0.4*H));};
+  const feet=new Set(c.reqFoot);
+  for(const i of c.reqFoot)if(!st.some(s=>inBox(P[i],s)))return null;
+  let cut=0,fitSum=0,fitN=0;
+  if(o.feetMode==='any'){
+    st.forEach(s=>{if(!P.some(f=>!(f.i===s.a||f.i===s.b)&&inBox(f,s)))cut++;});
+  }else{
+    const covered=s=>{for(const k of feet)if(inBox(P[k],s))return P[k];for(const k of hand)if(k!==s.a&&k!==s.b&&inBox(P[k],s))return P[k];return null;};
+    const pref={foot:1,poor:.75,good:.55};
+    st.forEach((s,si)=>{
+      const f0=covered(s);if(f0){fitSum+=ideal(f0,s);fitN++;return;}
+      let best=null,bs=0;
+      for(const f of P){if(hand.has(f.i)||feet.has(f.i)||!inBox(f,s))continue;
+        let cov=0;for(let k=si;k<st.length;k++)if(inBox(f,st[k]))cov++;
+        const sc=pref[f.cls]*(1+0.25*Math.min(cov,4))*(0.4+ideal(f,s))/(1+0.15*f.uses);
+        if(sc>bs){bs=sc;best=f;}}
+      if(best){feet.add(best.i);fitSum+=ideal(best,s);fitN++;}else cut++;
+    });
+    /* two feet to start on the easier levels when the wall allows it */
+    if(['warmup','easy','medium'].includes(o.level)){
+      const s0=st[0];const have=[...feet,...hand].filter(k=>k!==s0.a&&k!==s0.b&&inBox(P[k],s0));
+      if(have.length===1){let best=null,bs=0;for(const f of P){if(hand.has(f.i)||feet.has(f.i)||!inBox(f,s0))continue;
+        if(Math.abs(f.X-P[have[0]].X)<0.12*H)continue;const sc=pref[f.cls]*(0.4+ideal(f,s0));if(sc>bs){bs=sc;best=f;}}
+        if(best)feet.add(best.i);}
+    }
+  }
+  /* the start stance always needs feet (sit start on a 47° board) */
+  const s0=st[0];
+  const startFoot=o.feetMode==='any'?P.some(f=>f.i!==s0.a&&f.i!==s0.b&&inBox(f,s0)):[...feet,...hand].some(k=>k!==s0.a&&k!==s0.b&&inBox(P[k],s0));
+  if(!startFoot)return null;
+  if(cut>L.cut)return null;
+  return {feet:[...feet],cut,fit:fitN?fitSum/fitN:1,stances:st.length};
+}
+
+function genScore(c,r){
+  const {P,H,L,o}=c,n=r.moves.length;
+  if(n<L.n[0]||n>L.n[1])return null;
+  /* rule 5: no redundant holds */
+  for(let j=0;j+1<n;j++){const a=r.moves[j],b=r.moves[j+1];
+    if(Math.hypot(P[b.to].X-P[a.from].X,P[b.to].Y-P[a.from].Y)<=L.d[1]*H&&P[b.to].Y-P[a.stay].Y>=0.1*H)return null;}
+  const ds=r.moves.map(m=>m.d/H),sorted=ds.slice().sort((a,b)=>a-b),med=sorted[Math.floor((n-1)/2)],mx=sorted[n-1];
+  const ratio=mx/med;
+  const big=ds.filter(d=>d>1.35*med).length;
+  let cons;
+  if(ratio<=1.25)cons=1;else if(ratio<=1.35)cons=0.75;
+  else if(o.level==='project'&&ratio<=1.5&&big===1)cons=0.6;
+  else return null;
+  const cen=(L.d[0]+L.d[1])/2,half=(L.d[1]-L.d[0])/2;
+  const reach=ds.reduce((s,d)=>s+Math.max(0,1-Math.abs(d-cen)/half),0)/n;
+  const imax=ds.indexOf(mx);
+  const crux=(n>=4&&(imax===0||imax===n-1)&&ratio>1.15)?0.4:1;
+  const handIdx=r.cfg.holds.concat(r.moves.map(m=>m.to));
+  const poorShare=handIdx.filter(i=>P[i].cls==='poor').length/handIdx.length;
+  if(o.level==='warmup'&&handIdx.some(i=>P[i].cls==='poor'&&!c.req.has(i)))return null;
+  const holdFit=poorShare<L.poor[0]?1-(L.poor[0]-poorShare)*1.5:poorShare>L.poor[1]?1-(poorShare-L.poor[1])*2:1;
+  const xs=handIdx.map(i=>P[i].X),spread=Math.min(1,(Math.max(...xs)-Math.min(...xs))/(0.6*H));
+  const variety=r.moves.filter(m=>Math.abs(P[m.to].X-P[m.stay].X)>0.1*H).length/n;
+  const flow=0.5*spread+0.5*Math.min(1,variety*1.4);
+  const fresh=handIdx.reduce((s,i)=>s+1/(1+P[i].uses),0)/handIdx.length;
+  /* rule 10: not a near-copy of a saved problem */
+  const hs=new Set(handIdx);
+  for(const set of c.savedSets){let k=0;for(const i of hs)if(set.has(i))k++;if(k/hs.size>=0.7)return null;}
+  const ft=genFeet(c,r);if(!ft)return null;
+  const feetScore=Math.max(0,ft.fit-0.15*ft.cut);
+  const total=100*(0.25*reach+0.2*cons+0.1*crux+0.12*Math.max(0,holdFit)+0.13*flow+0.1*feetScore+0.1*fresh);
+  return {score:Math.round(total),ds,ft,handIdx,poorShare,parts:{reach,cons,crux,holdFit,flow,feetScore,fresh}};
+}
+
+function genRun(o,budgetMs,seed){
+  const c=genContext(o),rng=mulberry32(seed||1);
+  const now=()=>(typeof performance!=='undefined'?performance.now():Date.now());
+  const t0=now(),found=[],seen=new Set();let tries=0;
+  if(!c.startCfgs.length)return {c,found,tries,reason:'nostart'};
+  while(now()-t0<budgetMs&&tries<60000){tries++;
+    const r=genRollout(c,rng);if(!r)continue;
+    const key=r.cfg.holds.concat(r.moves.map(m=>m.to)).join(',');if(seen.has(key))continue;seen.add(key);
+    const sc=genScore(c,r);if(!sc)continue;
+    found.push(Object.assign(r,sc));
+  }
+  found.sort((a,b)=>b.score-a.score);
+  const picks=[];
+  for(const f of found){const A=new Set(f.handIdx);
+    if(picks.some(p=>{let k=0;for(const i of p.handIdx)if(A.has(i))k++;return k/Math.min(A.size,p.handIdx.length)>0.5;}))continue;
+    picks.push(f);if(picks.length>=8)break;}
+  return {c,found:picks,tries,total:found.length};
+}
+
+function genToHolds(c,f){
+  const {P}=c,out=[];
+  const add=(i,role)=>{const h=P[i];out.push({x:h.x,y:h.y,r:h.r,role,color:''});};
+  f.cfg.holds.forEach(i=>add(i,'start'));
+  f.moves.forEach(m=>add(m.to,m.to===f.finish?'finish':'hand'));
+  f.ft.feet.forEach(i=>add(i,'foot'));
+  return out;
+}
+
+
 /* ---------- view state ---------- */
 const F={diffs:new Set(),sent:'all',q:'',sort:'newest'};
 let V={name:'list'};
 let stage=null;
-function go(name,props){V=Object.assign({name},props||{});stage=null;curStage=null;window.scrollTo(0,0);render();}
+function go(name,props){
+  if(V.name==='map'&&name!=='map'){const w=activeWall();if(w)flushMapSave(w);}
+  V=Object.assign({name},props||{});stage=null;curStage=null;window.scrollTo(0,0);render();}
 const isStandalone=()=>(window.matchMedia&&matchMedia('(display-mode: standalone)').matches)||window.navigator.standalone===true;
 function holdIcon(role){
   const c=(r,d)=>`<circle cx="12" cy="12" r="${r}" fill="none" stroke="currentColor" stroke-width="2" ${d?`stroke-dasharray="${d}"`:''}/>`;
@@ -282,6 +551,8 @@ function render(){
     case 'settings':app.innerHTML=viewSettings();break;
     case 'view':app.innerHTML=viewProblem();mountView();break;
     case 'edit':app.innerHTML=viewEdit();mountEdit();break;
+    case 'map':app.innerHTML=viewMap();mountMap();break;
+    case 'gen':app.innerHTML=viewGen();mountGen();break;
     default:app.innerHTML=viewList();renderRows();
   }
 }
@@ -309,7 +580,7 @@ function viewList(){
   const w=V.wallId?wallById(V.wallId):activeWall();const ro=!!w.archived;
   return `<div class="top">${ro?'<button class="btn" data-act="settings">‹ Back</button>':''}
     <div class="ttl">${ro?esc(w.name):'Boulders'}</div>
-    ${ro?'':'<button class="btn pri" data-act="new">+ New</button><button class="btn" data-act="settings" aria-label="Settings">⚙︎</button>'}</div>
+    ${ro?'':'<button class="btn" data-act="gen">Generate</button><button class="btn pri" data-act="new">+ New</button><button class="btn" data-act="settings" aria-label="Settings">⚙︎</button>'}</div>
   ${ro?'<div class="banner">Archived wall set (read-only). '+esc(fmt(w.archivedAt))+'</div>':''}
   ${bannersHTML(ro)}
   <div class="chips">${DIFFS.map(([k,l])=>`<button class="chip c-${k} ${F.diffs.has(k)?'':'off'}" data-act="fdiff" data-v="${k}">${l}</button>`).join('')}</div>
@@ -446,6 +717,208 @@ async function saveDraft(){
   go('view',{pid:p.id,dim:lsGet('dim','1')==='1'});
 }
 
+/* ---------- hold map: every hold on the wall, typed Good / Poor / Foot ---------- */
+const inPerPx=w=>w.boardFt*12/w.h;
+function mapRingSVG(h,W,H,thin){
+  const cx=h.x*W,cy=h.y*H,R=h.r*W,vs='vector-effect="non-scaling-stroke"';
+  const col=h.cls==='poor'?'#ff9f1a':'#ffffff',dash=h.cls==='foot'?'stroke-dasharray="5 4"':'';
+  const top=thin?2:3.5;
+  return `<circle cx="${cx}" cy="${cy}" r="${R}" fill="none" stroke="#000" stroke-opacity=".8" stroke-width="${top+3.5}" ${vs}/><circle cx="${cx}" cy="${cy}" r="${R}" fill="none" stroke="${col}" stroke-opacity="${thin?.8:1}" stroke-width="${top}" ${dash} ${vs}/>`;
+}
+function hitMap(map,wall,x,y,k){
+  let best=-1,bd=1e9;
+  map.forEach((h,i)=>{const d=Math.hypot((x-h.x)*wall.w,(y-h.y)*wall.h);if(d<bd){bd=d;best=i;}});
+  return best>=0&&bd<=Math.max(map[best].r*wall.w*1.25,22/k)?best:-1;
+}
+function mapCounts(map){const c={good:0,poor:0,foot:0};map.forEach(h=>c[h.cls]++);return c;}
+function mapIcon(cls){
+  if(cls==='erase')return `<svg width="26" height="26" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>`;
+  const col=cls==='poor'?'#ff9f1a':'#fff';
+  return `<svg width="26" height="26" viewBox="0 0 24 24"><circle cx="12" cy="12" r="${cls==='foot'?6:9}" fill="none" stroke="${col}" stroke-width="2.4" ${cls==='foot'?'stroke-dasharray="3 2.5"':''}/></svg>`;
+}
+function viewMap(){
+  return `<div class="top"><button class="btn" data-act="mapdone">‹ Done</button><div class="ttl">Hold map</div></div>
+  <div id="stage" class="stage"></div>
+  <div class="srow"><button class="btn sm" data-act="mundo">↶ Undo</button><button class="btn sm" data-act="fit">Fit</button><span class="mut" id="mcount"></span></div>
+  <div id="mapCtrl"></div>`;
+}
+function drawMap(){
+  const w=activeWall();if(!stage)return;
+  stage.raw(w.holdMap.map(h=>mapRingSVG(h,w.w,w.h,false)).join(''));
+  const c=mapCounts(w.holdMap),el=$('#mcount');
+  if(el)el.textContent=`${w.holdMap.length} holds · ${c.good} good · ${c.poor} poor · ${c.foot} foot`;
+}
+function renderMapCtrl(){
+  const w=activeWall(),empty=!w.holdMap.length;
+  $('#mapCtrl').innerHTML=`
+  <div class="tools">${[['good','Good'],['poor','Poor'],['foot','Foot'],['erase','Erase']].map(([k,l])=>`<button class="btn ${V.tool===k?'on':''}" data-act="mtool" data-v="${k}">${mapIcon(k)}<span>${l}</span></button>`).join('')}</div>
+  <div class="hint">Pick a type, then tap a hold to add it or change its type. <b>Good</b>: holds you can hang on at 47°. <b>Poor</b>: crimps, slopers, pinches. <b>Foot</b>: chips only for feet.</div>
+  <label class="lbl">Ring size for new holds</label><input id="ring" type="range" min="12" max="70" value="${Math.round(V.ring*1000)}">
+  <div class="card"><h3>${empty?'Start your map':'Fill in the map'}</h3>
+   <div class="mut" style="margin-bottom:10px">The generator only uses holds on this map. Automatic finding is a first draft: check every ring, erase anything that isn't a hold, add holds it missed, and fix the types.</div>
+   <div class="acts" style="flex-direction:column"><button class="btn ${empty?'pri':''}" data-act="mdetect">Find holds automatically</button>
+   <button class="btn" data-act="mimport">Add holds from my boulders</button></div>
+   ${empty?'':'<button class="btn danger" data-act="mclear">Clear map</button>'}</div>`;
+}
+function mountMap(){
+  const w=activeWall();
+  stage=mountStage($('#stage'),w,(x,y,k)=>{
+    if(x<0||x>1||y<0||y>1)return;
+    const i=hitMap(w.holdMap,w,x,y,k);
+    if(V.tool==='erase'){if(i<0)return;pushMapUndo();w.holdMap.splice(i,1);}
+    else if(i>=0){if(w.holdMap[i].cls===V.tool)return;pushMapUndo();w.holdMap[i].cls=V.tool;}
+    else{pushMapUndo();w.holdMap.push(normMapHold({x,y,r:V.ring,cls:V.tool}));}
+    queueMapSave(w);drawMap();
+  });
+  renderMapCtrl();drawMap();
+}
+function pushMapUndo(){V.undo.push(JSON.stringify(activeWall().holdMap));if(V.undo.length>60)V.undo.shift();}
+async function detectForWall(w){
+  const img=new Image();img.src=photoURL(w);
+  await (img.decode?img.decode():new Promise((res,rej)=>{img.onload=res;img.onerror=rej;}));
+  const sc=640/Math.max(w.w,w.h),cw=Math.round(w.w*sc),ch=Math.round(w.h*sc);
+  const cv=document.createElement('canvas');cv.width=cw;cv.height=ch;
+  const g=cv.getContext('2d',{willReadFrequently:true});g.drawImage(img,0,0,cw,ch);
+  return detectHoldsRGBA(g.getImageData(0,0,cw,ch).data,cw,ch);
+}
+/* size is only a first guess at the type: the user fixes it */
+const guessCls=(w,r)=>{const rin=r*w.w*inPerPx(w);return rin<1.25?'foot':rin<2.1?'poor':'good';};
+function mergeIntoMap(w,list){
+  let added=0;
+  for(const h of list){
+    const clash=w.holdMap.some(m=>Math.hypot((m.x-h.x)*w.w,(m.y-h.y)*w.h)<Math.max(m.r,h.r)*w.w*0.9);
+    if(clash)continue;w.holdMap.push(normMapHold(h));added++;
+  }
+  return added;
+}
+
+/* ---------- generator screen ---------- */
+const GEN={req:[],level:lsGet('genLevel','medium'),feet:lsGet('genFeet','marked'),res:null,idx:0,note:'',msg:'',busy:false,levelUsed:null,ctx:null};
+if(!DL[GEN.level])GEN.level='medium';
+const handHolds=w=>w.holdMap.filter(h=>h.cls!=='foot');
+function viewGen(){
+  const w=activeWall();
+  GEN.req=GEN.req.filter(id=>w.holdMap.some(h=>h.id===id));
+  if(GEN.res&&GEN.res.length){
+    const n=GEN.res.length;
+    return `<div class="top"><button class="btn" data-act="genback">‹ Holds</button><div class="ttl">Generated</div><button class="btn pri" data-act="gensave">Save</button></div>
+    <div id="stage" class="stage"></div>
+    <div class="srow">${n>1?`<button class="btn sm" data-act="gprev" ${GEN.idx<=0?'disabled style="opacity:.35"':''}>‹ Prev</button><span class="mut" style="min-width:58px;text-align:center">${GEN.idx+1} / ${n}</span><button class="btn sm" data-act="gnext" ${GEN.idx>=n-1?'disabled style="opacity:.35"':''}>Next ›</button>`:''}
+    <span style="margin-left:auto;display:flex;gap:8px"><button class="btn sm ${GEN.busy?'gbusy':''}" data-act="gmore">More</button><button class="btn sm" data-act="fit">Fit</button></span></div>
+    <div id="gInfo"></div>`;
+  }
+  const hands=handHolds(w).length,ok=hands>=20;
+  const ft=Math.floor(climberIn()/12),inch=Math.round(climberIn()-ft*12);
+  return `<div class="top"><button class="btn" data-act="home">‹ Back</button><div class="ttl">Generate</div><button class="btn" data-act="map">Hold map</button></div>
+  ${ok?'':`<div class="banner">Map your holds first. The generator builds problems only from holds on your hold map, and it has ${hands} hand hold${hands===1?'':'s'} so far. <a href="#" data-act="map" style="color:var(--acc)">Open hold map</a></div>`}
+  <div id="stage" class="stage"></div>
+  <div class="hint" id="gsel"></div>
+  <label class="lbl">Level</label><div class="chips lvl">${DIFFS.map(([k,l])=>`<button class="chip c-${k} ${GEN.level===k?'':'off'}" data-act="glevel" data-v="${k}">${l}</button>`).join('')}</div>
+  <label class="lbl">Feet</label><div class="seg"><button class="${GEN.feet==='marked'?'on':''}" data-act="gfeet" data-v="marked">Marked feet</button><button class="${GEN.feet==='any'?'on':''}" data-act="gfeet" data-v="any">Any feet</button></div>
+  ${GEN.msg?`<div class="banner">${esc(GEN.msg)}</div>`:''}
+  <p><button class="btn pri ${GEN.busy?'gbusy':''}" style="width:100%" data-act="gogen" ${ok&&GEN.req.length?'':'disabled style="width:100%;opacity:.45"'}>${GEN.busy?'Generating…':'Generate problems'}</button></p>
+  <div class="hint">Using a ${w.boardFt} ft board and a ${ft}'${inch}" climber. Change these in Settings.</div>`;
+}
+function drawGenPick(){
+  const w=activeWall();if(!stage)return;
+  const W=w.w,H=w.h,fs=Math.max(14,W*0.028);
+  const sel=GEN.req.map(id=>w.holdMap.find(h=>h.id===id)).filter(Boolean);
+  const base=w.holdMap.filter(h=>!GEN.req.includes(h.id)).map(h=>mapRingSVG(h,W,H,true)).join('');
+  const hi=sel.map((h,n)=>{const cx=h.x*W,cy=h.y*H,R=Math.max(h.r*W,W*0.018),vs='vector-effect="non-scaling-stroke"';
+    return `<circle cx="${cx}" cy="${cy}" r="${R}" fill="none" stroke="#000" stroke-width="10" ${vs}/><circle cx="${cx}" cy="${cy}" r="${R}" fill="none" stroke="#fff" stroke-width="6" ${vs}/><text x="${cx+R*1.1}" y="${cy-R*0.6}" font-size="${fs}" font-weight="700" fill="#fff" stroke="#000" stroke-width="${fs*0.18}" paint-order="stroke">${n+1}</text>`;}).join('');
+  stage.raw(base+hi);
+  const el=$('#gsel');
+  if(el)el.innerHTML=GEN.req.length?`Must include: ${GEN.req.length} of 3 holds. <a href="#" data-act="gclear" style="color:var(--acc)">Clear</a>`:'Tap 1–3 holds the problem must use. Pinch to zoom for small holds.';
+}
+function mountGen(){
+  const w=activeWall();
+  if(GEN.res&&GEN.res.length){
+    stage=mountStage($('#stage'),w,null,genStep);
+    drawGenResult();attachSwipe($('#gInfo'),genStep);
+    if(V.anim){try{$('#stage').animate([{transform:`translateX(${V.anim*36}px)`,opacity:.35},{transform:'none',opacity:1}],{duration:180,easing:'ease-out'});}catch(e){}}
+    return;
+  }
+  stage=mountStage($('#stage'),w,(x,y,k)=>{
+    if(x<0||x>1||y<0||y>1)return;
+    const i=hitMap(w.holdMap,w,x,y,k);if(i<0){toast('Tap on a mapped hold');return;}
+    const id=w.holdMap[i].id,j=GEN.req.indexOf(id);
+    if(j>=0)GEN.req.splice(j,1);else if(GEN.req.length>=3){toast('Up to 3 holds');return;}else GEN.req.push(id);
+    GEN.msg='';const b=$('[data-act=gogen]');
+    if(b){const ok=handHolds(w).length>=20&&GEN.req.length;b.disabled=!ok;b.style.opacity=ok?'':'.45';}
+    drawGenPick();
+  });
+  drawGenPick();
+}
+function drawGenResult(){
+  const w=activeWall(),f=GEN.res[GEN.idx],W=w.w,H=w.h;
+  const req=GEN.req.map(id=>w.holdMap.find(h=>h.id===id)).filter(Boolean);
+  const marks=req.map(h=>`<circle cx="${h.x*W}" cy="${h.y*H}" r="${Math.max(h.r*W,W*0.018)*1.5}" fill="none" stroke="#fff" stroke-width="2.5" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/>`).join('');
+  stage.render(f.holds,true,marks);
+  const lv=GEN.levelUsed,inch=f.ds.map(d=>Math.round(d*climberIn()));
+  const feet=f.holds.filter(h=>h.role==='foot').length,poor=f.poorCount;
+  $('#gInfo').innerHTML=`${GEN.note?`<div class="banner">${esc(GEN.note)}</div>`:''}
+  <div class="card"><div class="srow" style="margin:0">${chipHTML(lv)}<span style="font-weight:600">Quality ${f.score}/100</span></div>
+   <div class="kv"><span>Hand moves</span><span>${f.ds.length}, ${Math.min(...inch)}–${Math.max(...inch)} in each</span></div>
+   <div class="kv"><span>Feet</span><span>${GEN.feet==='any'?'Any feet':feet+' marked foothold'+(feet===1?'':'s')}${f.cut?` · ${f.cut} cut-loose`:''}</span></div>
+   <div class="kv"><span>Poor hand holds</span><span>${poor}</span></div>
+   <div class="mut" style="margin-top:8px">Dashed circles mark the ${req.length===1?'hold':'holds'} you chose. Swipe for other options.</div></div>`;
+}
+function genStep(d){
+  if(V.name!=='gen'||!GEN.res)return;const j=GEN.idx+d;
+  if(j<0||j>=GEN.res.length){toast(d>0?'Last option. Tap More for new ones.':'First option');return;}
+  GEN.idx=j;go('gen',{anim:d});
+}
+function genOpts(level,w){return {map:w.holdMap,wallW:w.w,wallH:w.h,boardIn:w.boardFt*12,H:climberIn(),level,reqIds:GEN.req,feetMode:GEN.feet,saved:S.problems.filter(p=>p.wallId===w.id)};}
+function genPack(c,f){return {holds:genToHolds(c,f),score:f.score,ds:f.ds,cut:f.ft.cut,poorCount:f.handIdx.filter(i=>c.P[i].cls==='poor').length,key:f.handIdx.slice().sort((a,b)=>a-b).join(',')};}
+function genExplain(c){
+  const H=c.H,R=c.reqHand.map(i=>c.P[i]);
+  for(let a=0;a<R.length;a++)for(let b=a+1;b<R.length;b++){
+    const dx=Math.abs(R[a].X-R[b].X),dy=Math.abs(R[a].Y-R[b].Y);
+    if(Math.hypot(dx,dy)<0.08*H)return 'Two of your holds are too close together to be separate moves. Pick one of them.';
+    if(dx>0.55*H&&dy<0.5*dx)return 'Two of your holds are far apart side to side at nearly the same height. Problems here climb upward, so pick holds that are more stacked, or use one of them.';
+  }
+  if(!c.startCfgs.length)return 'No start fits with your lowest chosen hold. Pick a higher hold, or map more Good holds near the bottom of the hand holds.';
+  return 'No problem passed the quality rules with these holds. Try another level, or swap one of the holds.';
+}
+const tick=()=>new Promise(r=>setTimeout(r,30));
+async function runGen(more){
+  const w=activeWall();if(GEN.busy)return;
+  GEN.busy=true;GEN.msg='';render();await tick();
+  try{
+    if(more&&GEN.res){
+      const r=genRun(genOpts(GEN.levelUsed,w),450,(Date.now()^0x5bd1e995)>>>0);
+      const have=new Set(GEN.res.map(f=>f.key));let added=0;
+      for(const f of r.found){const p=genPack(r.c,f);
+        const A=new Set(p.key.split(','));
+        if(have.has(p.key)||GEN.res.some(q=>{const B=q.key.split(',');let k=0;for(const x of B)if(A.has(x))k++;return k/Math.min(A.size,B.length)>0.5;}))continue;
+        GEN.res.push(p);have.add(p.key);added++;}
+      toast(added?`${added} more option${added===1?'':'s'}`:'No new options found');
+      if(added)GEN.idx=GEN.res.length-added;
+    }else{
+      const i0=GEN_ORDER.indexOf(GEN.level);
+      const tries=[GEN.level,GEN_ORDER[i0+1],GEN_ORDER[i0-1]].filter(Boolean);
+      let got=null,lvUsed=null,first=null;
+      for(const lv of tries){
+        const r=genRun(genOpts(lv,w),400,(Date.now()^0x9e3779b9)>>>0);if(!first)first=r;
+        if(r.found.length){got=r;lvUsed=lv;break;}
+        await tick();
+      }
+      if(got){
+        GEN.res=got.found.map(f=>genPack(got.c,f));GEN.idx=0;GEN.levelUsed=lvUsed;
+        GEN.note=lvUsed!==GEN.level?`No ${DL[GEN.level]} problem fits these holds, so these are ${DL[lvUsed]}.`:'';
+      }else{GEN.res=null;GEN.msg=genExplain(first.c);}
+    }
+  }catch(e){GEN.msg='Something went wrong while generating. Try again.';}
+  GEN.busy=false;go('gen');
+}
+function genSave(){
+  const w=activeWall(),f=GEN.res[GEN.idx];
+  const n=S.problems.filter(p=>/^Gen \d+$/.test(p.name)).reduce((m,p)=>Math.max(m,+p.name.slice(4)),0)+1;
+  go('edit',{isNew:true,fromGen:true,color:'',undo:[],role:'hand',ring:+lsGet('ring',0.03),dim:false,
+    draft:{id:uid(),wallId:w.id,name:'Gen '+n,difficulty:GEN.levelUsed,stars:0,feetRule:GEN.feet==='any'?'any':'marked',holds:JSON.parse(JSON.stringify(f.holds)),notes:'',sent:false,firstSentAt:null,attempts:0,lastClimbedAt:null,createdAt:now(),updatedAt:now()}});
+  V.orig=JSON.stringify(V.draft);
+}
+
 /* ---------- settings ---------- */
 let storeInfo={persisted:null,usage:null};
 async function refreshStore(){
@@ -471,6 +944,11 @@ function viewSettings(){
   <div class="card"><h3>Wall</h3>
    <div class="mut" style="margin-bottom:8px">${aw?esc(aw.name)+' · '+S.problems.filter(p=>p.wallId===aw.id).length+' boulders':'No active wall'}</div>
    <button class="btn" data-act="newwall">New wall set (archives current boulders)</button></div>
+  ${aw?(()=>{const ft=Math.floor(climberIn()/12),inch=Math.round(climberIn()-ft*12);return `<div class="card"><h3>Problem generator</h3>
+   <label class="lbl">Board length along the panel (ft)</label><input id="boardFt" type="number" inputmode="decimal" min="4" max="30" step="0.5" value="${aw.boardFt}">
+   <label class="lbl">Climber height</label><div class="srow" style="margin:0;flex-wrap:nowrap"><input id="htFt" type="number" inputmode="numeric" min="4" max="7" value="${ft}" style="flex:1"><span>ft</span><input id="htIn" type="number" inputmode="numeric" min="0" max="11" value="${inch}" style="flex:1"><span>in</span></div>
+   <div class="mut" style="margin:8px 0">The photo should show the whole board, top to bottom. Move lengths scale with these numbers.</div>
+   <button class="btn" data-act="map">Edit hold map (${aw.holdMap.length} holds)</button></div>`;})():''}
   ${arch.length?`<div class="card"><h3>Archived wall sets</h3>${arch.map(w=>`<div class="row" data-act="openwall" data-id="${w.id}"><div class="rmain"><div class="rname">${esc(w.name)}</div><div class="mut">${S.problems.filter(p=>p.wallId===w.id).length} boulders · archived ${fmt(w.archivedAt)}</div></div><div class="rright">›</div></div>`).join('')}</div>`:''}
   <div class="card"><h3>Storage</h3><div id="storeBox">${storeHTML()}</div></div>`;
 }
@@ -478,8 +956,8 @@ function toDataURL(blob){return new Promise((res,rej)=>{const r=new FileReader()
 async function exportBackup(){
   try{
     const walls=[];
-    for(const w of S.walls)walls.push({id:w.id,name:w.name,w:w.w,h:w.h,createdAt:w.createdAt,archived:w.archived,archivedAt:w.archivedAt,photoType:w.photoType,photoData:await toDataURL(new Blob([w.photoBuf],{type:w.photoType}))});
-    const json=JSON.stringify({app:'wallapp',version:SCHEMA,exportedAt:now(),walls,problems:S.problems});
+    for(const w of S.walls)walls.push({id:w.id,name:w.name,w:w.w,h:w.h,createdAt:w.createdAt,archived:w.archived,archivedAt:w.archivedAt,holdMap:w.holdMap,boardFt:w.boardFt,photoType:w.photoType,photoData:await toDataURL(new Blob([w.photoBuf],{type:w.photoType}))});
+    const json=JSON.stringify({app:'wallapp',version:SCHEMA,exportedAt:now(),settings:{climberIn:climberIn()},walls,problems:S.problems});
     const name='wall-backup-'+new Date().toISOString().slice(0,10)+'.json';
     const file=new File([json],name,{type:'application/json'});
     let ok=false;
@@ -510,7 +988,7 @@ async function importBackup(file){
     let act=walls.filter(w=>!w.archived).sort((a,b)=>b.createdAt-a.createdAt);
     act.slice(1).forEach(w=>{w.archived=true;w.archivedAt=w.archivedAt||now();});
     const problems=d.problems.map(normProb);
-    const meta={key:'meta',schemaVersion:SCHEMA,lastBackupAt:+d.exportedAt||now(),changes:0};
+    const meta=Object.assign({},META_DEFAULTS,{lastBackupAt:+d.exportedAt||now(),changes:0,climberIn:(d.settings&&+d.settings.climberIn)||70});
     const t=db.transaction(['walls','problems','meta'],'readwrite');
     try{
       t.objectStore('walls').clear();t.objectStore('problems').clear();t.objectStore('meta').clear();
@@ -562,7 +1040,32 @@ async function act(a,el){
     case 'star':V.draft.stars=(V.draft.stars===+v)?0:+v;renderEdCtrl();break;
     case 'feet':V.draft.feetRule=v;renderEdCtrl();break;
     case 'undo':if(V.undo.length){V.draft.holds=JSON.parse(V.undo.pop());drawEdit();}break;
-    case 'ecancel':if(JSON.stringify(V.draft)!==V.orig&&!confirm('Discard your changes?'))break;V.isNew?go('list'):go('view',{pid:V.draft.id});break;
+    case 'ecancel':if(JSON.stringify(V.draft)!==V.orig&&!confirm('Discard your changes?'))break;V.fromGen?go('gen'):V.isNew?go('list'):go('view',{pid:V.draft.id});break;
+    case 'gen':GEN.msg='';go('gen');break;
+    case 'map':go('map',{from:V.name,tool:'good',undo:[],ring:+lsGet('ring',0.03)});break;
+    case 'mapdone':{const from=V.from;GEN.res=null;GEN.note='';go(from==='settings'?'settings':'gen');break;}
+    case 'mtool':V.tool=v;renderMapCtrl();break;
+    case 'mundo':if(V.undo.length){const w=activeWall();w.holdMap=JSON.parse(V.undo.pop());queueMapSave(w);drawMap();}break;
+    case 'mdetect':{const w=activeWall();el.disabled=true;el.textContent='Finding holds…';await tick();
+      try{const found=await detectForWall(w);pushMapUndo();
+        const added=mergeIntoMap(w,found.map(h=>({x:h.x,y:h.y,r:h.r,cls:guessCls(w,h.r)})));
+        queueMapSave(w);toast(added?`Added ${added} holds. Check each one.`:'No new holds found');}
+      catch(e){toast('Could not read the wall photo');}
+      renderMapCtrl();drawMap();window.scrollTo({top:0,behavior:'smooth'});break;}
+    case 'mimport':{const w=activeWall();pushMapUndo();
+      const list=[];S.problems.filter(p=>p.wallId===w.id).forEach(p=>p.holds.forEach(h=>list.push({x:h.x,y:h.y,r:h.r,cls:h.role==='foot'?'foot':'good'})));
+      const added=mergeIntoMap(w,list);queueMapSave(w);toast(added?`Added ${added} holds from your boulders`:'Those holds are already mapped');renderMapCtrl();drawMap();window.scrollTo({top:0,behavior:'smooth'});break;}
+    case 'mclear':if(!confirm('Remove every hold from the map? Your boulders are not affected.'))break;
+      {const w=activeWall();pushMapUndo();w.holdMap=[];queueMapSave(w);renderMapCtrl();drawMap();break;}
+    case 'glevel':GEN.level=v;lsSet('genLevel',v);document.querySelectorAll('[data-act=glevel]').forEach(b=>b.classList.toggle('off',b.dataset.v!==v));break;
+    case 'gfeet':GEN.feet=v;lsSet('genFeet',v);document.querySelectorAll('[data-act=gfeet]').forEach(b=>b.classList.toggle('on',b.dataset.v===v));break;
+    case 'gclear':GEN.req=[];GEN.msg='';go('gen');break;
+    case 'gogen':if(!el.disabled)await runGen(false);break;
+    case 'gmore':await runGen(true);break;
+    case 'genback':GEN.res=null;GEN.note='';go('gen');break;
+    case 'gprev':genStep(-1);break;
+    case 'gnext':genStep(1);break;
+    case 'gensave':genSave();break;
     case 'esave':await saveDraft();break;
     case 'delete':if(!confirm('Delete this boulder? This cannot be undone.'))break;
       try{await commitProblem(V.draft,true);go('list');}catch(e){toast('Delete failed. Nothing was changed.');}break;
@@ -588,8 +1091,9 @@ document.addEventListener('click',e=>{
   act(el.dataset.act,el).catch(()=>toast('Something went wrong'));
 });
 document.addEventListener('keydown',e=>{
-  if(V.name!=='view'||/^(INPUT|TEXTAREA|SELECT)$/.test((e.target||{}).tagName||''))return;
-  if(e.key==='ArrowRight')navStep(1);else if(e.key==='ArrowLeft')navStep(-1);
+  if((V.name!=='view'&&V.name!=='gen')||/^(INPUT|TEXTAREA|SELECT)$/.test((e.target||{}).tagName||''))return;
+  const step=V.name==='gen'?genStep:navStep;
+  if(e.key==='ArrowRight')step(1);else if(e.key==='ArrowLeft')step(-1);
 });
 document.addEventListener('input',e=>{
   const t=e.target;
@@ -601,6 +1105,10 @@ document.addEventListener('input',e=>{
 document.addEventListener('change',e=>{
   const t=e.target;
   if(t.id==='sort'){F.sort=t.value;renderRows();}
+  else if(t.id==='boardFt'){const w=activeWall(),v=+t.value;if(w&&v>=4&&v<=30){w.boardFt=v;saveWall(w).then(()=>toast('Board length saved')).catch(()=>toast('Could not save'));}else t.value=w?w.boardFt:12;}
+  else if(t.id==='htFt'||t.id==='htIn'){const ft=+($('#htFt').value||0),inch=+($('#htIn').value||0),tot=ft*12+inch;
+    if(tot>=48&&tot<=90)saveMeta(Object.assign({},S.meta,{climberIn:tot})).then(()=>toast('Climber height saved')).catch(()=>toast('Could not save'));
+    else toast('Enter a height between 4 ft and 7 ft 6 in');}
   else if(t.id==='fWall'&&t.files[0]){
     const f=t.files[0];t.value='';
     if(wallMode==='first'){const nm=(($('#suName')||{}).value||'').trim()||'Home wall';addWall(f,nm,false);}
